@@ -37,6 +37,7 @@ class TtsWebuiProvider {
     audioElement = document.createElement('audio');
     audioContext = null;
     audioWorkletNode = null;
+    streamId = 0; // Incremented to cancel in-flight streams
     currentVolume = 1.0; // Track current volume
 
     defaultSettings = {
@@ -516,13 +517,48 @@ class TtsWebuiProvider {
     }
 
     async initAudioWorklet(wavSampleRate) {
-        this.audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: wavSampleRate });
+        // Reuse the existing context/worklet so that consecutive requests queue in
+        // the worklet's buffer instead of playing over each other.
+        if (this.audioContext && this.audioContext.state !== 'closed'
+            && this.audioWorkletNode && this.audioContext.sampleRate === wavSampleRate) {
+            if (this.audioContext.state === 'suspended') {
+                await this.audioContext.resume();
+            }
+            return;
+        }
 
+        // First use, or the sample rate changed: replace the old context.
+        await this.closeAudioWorklet();
+
+        const audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: wavSampleRate });
         // Load the PCM processor from separate file
         const processorUrl = './scripts/extensions/third-party/sillytavern-extension-tts-webui/lib/pcm-processor.js';
-        await this.audioContext.audioWorklet.addModule(processorUrl);
-        this.audioWorkletNode = new AudioWorkletNode(this.audioContext, 'pcm-processor');
-        this.audioWorkletNode.connect(this.audioContext.destination);
+        await audioContext.audioWorklet.addModule(processorUrl);
+        const node = new AudioWorkletNode(audioContext, 'pcm-processor');
+        node.connect(audioContext.destination);
+        node.port.postMessage({ volume: this.currentVolume });
+        this.audioContext = audioContext;
+        this.audioWorkletNode = node;
+    }
+
+    async closeAudioWorklet() {
+        const { audioContext, audioWorkletNode } = this;
+        this.audioContext = null;
+        this.audioWorkletNode = null;
+        try {
+            audioWorkletNode?.disconnect();
+            if (audioContext && audioContext.state !== 'closed') {
+                await audioContext.close();
+            }
+        } catch (error) {
+            console.warn('Failed to close audio context:', error);
+        }
+    }
+
+    /** Stop playback and drop all queued streaming audio. */
+    clearStreamingAudio() {
+        this.streamId++; // Cancels any stream still being read
+        this.audioWorkletNode?.port.postMessage({ clear: true });
     }
 
     async processStreamingAudio(response) {
@@ -572,11 +608,17 @@ class TtsWebuiProvider {
 
     async streamToAudioWorklet(response) {
         const reader = response.body.getReader();
+        const streamId = this.streamId;
         let headerParsed = false;
         let wavInfo = null;
 
         const processStream = async ({ done, value }) => {
             if (done) {
+                return;
+            }
+            if (streamId !== this.streamId) {
+                // Superseded by stop / a new manual generation
+                await reader.cancel();
                 return;
             }
 
@@ -587,6 +629,10 @@ class TtsWebuiProvider {
 
                 // Initialize AudioWorklet with correct sample rate
                 await this.initAudioWorklet(wavInfo.sampleRate);
+                if (streamId !== this.streamId) {
+                    await reader.cancel();
+                    return;
+                }
 
                 // Skip WAV header (first 44 bytes typically)
                 const pcmData = value.slice(44);
@@ -705,6 +751,8 @@ class TtsWebuiProvider {
     }
 
     async previewTtsVoice(voiceId) {
+        // A manual generation replaces whatever is currently queued
+        this.clearStreamingAudio();
         this.audioElement.pause();
         this.audioElement.currentTime = 0;
 

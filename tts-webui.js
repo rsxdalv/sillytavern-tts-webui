@@ -29,6 +29,41 @@ const SUPPORTED_LANGUAGES = {
   zh: "Chinese 🇨🇳",
 };
 
+// SillyTavern has no "stop" callback for TTS providers, but every path that stops or
+// replaces playback (stop button, narrate, /speak, swipe, chat change) goes through
+// cancelTtsPlay(), which calls speechSynthesis.cancel().
+let activeProvider = null;
+if ('speechSynthesis' in window) {
+    const cancel = window.speechSynthesis.cancel.bind(window.speechSynthesis);
+    window.speechSynthesis.cancel = () => {
+        cancel();
+        activeProvider?.stopPlayback();
+    };
+}
+
+// A very short silent WAV, for SillyTavern to "play" in place of a request it has dropped.
+function silentWav(samples = 240, sampleRate = 24000) {
+    const view = new DataView(new ArrayBuffer(44 + samples * 2));
+    const text = (offset, value) => [...value].forEach((c, i) => view.setUint8(offset + i, c.charCodeAt(0)));
+    text(0, 'RIFF');
+    view.setUint32(4, 36 + samples * 2, true);
+    text(8, 'WAVEfmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    text(36, 'data');
+    view.setUint32(40, samples * 2, true);
+    return new Response(new Blob([view.buffer], { type: 'audio/wav' }));
+}
+
+function whenAborted(signal) {
+    return new Promise(resolve => signal.aborted ? resolve() : signal.addEventListener('abort', () => resolve(), { once: true }));
+}
+
 class TtsWebuiProvider {
     settings;
     voices = [];
@@ -37,7 +72,10 @@ class TtsWebuiProvider {
     audioElement = document.createElement('audio');
     audioContext = null;
     audioWorkletNode = null;
-    streamId = 0; // Incremented to cancel in-flight streams
+    abortController = new AbortController(); // Aborted on stop / a new manual generation
+    playbackQueue = Promise.resolve(); // Streams are fed to the player one at a time
+    blobPlayers = new Set(); // Blob mode: elements that have not finished playing
+    blobTail = null; // Blob mode: the last element queued
     currentVolume = 1.0; // Track current volume
 
     defaultSettings = {
@@ -75,6 +113,10 @@ class TtsWebuiProvider {
         language_id: "en",
         model_name: "just_a_placeholder",
     };
+
+    constructor() {
+        activeProvider = this;
+    }
 
     get settingsHtml() {
         let html = `
@@ -468,16 +510,35 @@ class TtsWebuiProvider {
     }
 
     async generateTts(text, voiceId) {
+        const { signal } = this.abortController;
+        const streaming = this.settings.streaming;
+
+        // A stop releases SillyTavern right away, but the request itself is not aborted:
+        // a TTS server may keep its model locked when a client leaves mid-stream.
+        const dropped = whenAborted(signal).then(() => streaming ? '' : silentWav());
+        return Promise.race([this.generate(text, voiceId, signal), dropped]);
+    }
+
+    async generate(text, voiceId, signal) {
+        const streaming = this.settings.streaming;
         const response = await this.fetchTtsGeneration(text, voiceId);
 
-        if (this.settings.streaming) {
+        if (streaming) {
             // Stream audio in real-time
-            await this.processStreamingAudio(response);
+            await this.playInOrder(() => this.processStreamingAudio(response, signal), signal);
             // Return empty string since audio is already played via AudioWorklet
             return '';
         }
 
         return response;
+    }
+
+    /** Run playback tasks one after another, in the order they were requested. */
+    playInOrder(task, signal) {
+        // A stopped task no longer waits its turn: it only has its response to read out
+        const run = Promise.race([this.playbackQueue, whenAborted(signal)]).then(task);
+        this.playbackQueue = run.catch(() => {});
+        return run;
     }
 
     async fetchTtsVoiceObjects() {
@@ -532,7 +593,8 @@ class TtsWebuiProvider {
 
         const audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: wavSampleRate });
         // Load the PCM processor from separate file
-        const processorUrl = './scripts/extensions/third-party/sillytavern-extension-tts-webui/lib/pcm-processor.js';
+        // Relative to this file, so the name of the install folder does not matter
+        const processorUrl = new URL('./lib/pcm-processor.js', import.meta.url).href;
         await audioContext.audioWorklet.addModule(processorUrl);
         const node = new AudioWorkletNode(audioContext, 'pcm-processor');
         node.connect(audioContext.destination);
@@ -555,13 +617,19 @@ class TtsWebuiProvider {
         }
     }
 
-    /** Stop playback and drop all queued streaming audio. */
-    clearStreamingAudio() {
-        this.streamId++; // Cancels any stream still being read
+    /** Stop playback and drop all queued audio and requests. */
+    stopPlayback() {
+        this.abortController.abort();
+        this.abortController = new AbortController();
+        this.playbackQueue = Promise.resolve();
         this.audioWorkletNode?.port.postMessage({ clear: true });
+        this.blobPlayers.forEach(audio => audio.pause());
+        this.blobPlayers.clear();
+        this.blobTail = null;
+        this.audioElement.pause();
     }
 
-    async processStreamingAudio(response) {
+    async processStreamingAudio(response, signal) {
         if (!response.ok) {
             throw new Error(`HTTP ${response.status}`);
         }
@@ -580,14 +648,14 @@ class TtsWebuiProvider {
 
         switch (mode) {
             case 'worklet':
-                await this.streamToAudioWorklet(response);
+                await this.streamToAudioWorklet(response, signal);
                 break;
             // case 'html5':
             //     // tts-webui.js:588 Uncaught (in promise) NotSupportedError: Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('audio/wav; codecs=1') is unsupported.
             //     await this.streamToHtml5Audio(response);
             //     break;
             case 'blob':
-                await this.streamToBlobUrl(response);
+                await this.streamToBlobUrl(response, signal);
                 break;
             default:
                 throw new Error(`Unknown playback mode: ${mode}`);
@@ -606,9 +674,8 @@ class TtsWebuiProvider {
         return { sampleRate, channels, bitsPerSample };
     }
 
-    async streamToAudioWorklet(response) {
+    async streamToAudioWorklet(response, signal) {
         const reader = response.body.getReader();
-        const streamId = this.streamId;
         let headerParsed = false;
         let wavInfo = null;
 
@@ -616,10 +683,9 @@ class TtsWebuiProvider {
             if (done) {
                 return;
             }
-            if (streamId !== this.streamId) {
-                // Superseded by stop / a new manual generation
-                await reader.cancel();
-                return;
+            if (signal.aborted) {
+                // Stopped: read the rest of the response without playing it
+                return processStream(await reader.read());
             }
 
             if (!headerParsed) {
@@ -629,9 +695,8 @@ class TtsWebuiProvider {
 
                 // Initialize AudioWorklet with correct sample rate
                 await this.initAudioWorklet(wavInfo.sampleRate);
-                if (streamId !== this.streamId) {
-                    await reader.cancel();
-                    return;
+                if (signal.aborted) {
+                    return processStream(await reader.read());
                 }
 
                 // Skip WAV header (first 44 bytes typically)
@@ -685,7 +750,7 @@ class TtsWebuiProvider {
         audioElement.play();
     }
 
-    async streamToBlobUrl(response) {
+    async streamToBlobUrl(response, signal) {
         const chunks = [];
         const reader = response.body.getReader();
         let audio = null;
@@ -704,6 +769,8 @@ class TtsWebuiProvider {
                 // Skip processing for header-only or split chunks
                 continue;
             }
+
+            if (signal.aborted) continue; // Stopped: read the response out unplayed
 
             // Capture current audio's full duration if it exists and is valid
             if (hasValidAudioDuration(audio)) {
@@ -725,23 +792,35 @@ class TtsWebuiProvider {
             await new Promise(resolve => {
                 newAudio.addEventListener('loadedmetadata', resolve, { once: true });
             });
-            
+            if (signal.aborted) continue;
+
             if (audio && cumulativeDuration > 0) {
                 // Skip to where the previous audio left off
                 newAudio.currentTime = cumulativeDuration;
                 console.log(`Seeking to ${cumulativeDuration}s in chunk ${chunks.length} (total duration: ${newAudio.duration}s)`);
-                
-                // Chain: play next audio when current ends
-                audio.addEventListener('ended', () => {
-                    newAudio.play();
-                    console.log(`Chained to chunk ${chunks.length}`);
-                });
+            }
+
+            this.blobPlayers.add(newAudio);
+            newAudio.addEventListener('ended', () => {
+                this.blobPlayers.delete(newAudio);
+                newAudio.remove();
+            });
+
+            // Chain after whatever is queued, including audio of an earlier request
+            const previous = this.blobTail;
+            if (previous && !previous.ended) {
+                previous.addEventListener('ended', () => {
+                    if (!signal.aborted) {
+                        newAudio.play();
+                        console.log(`Chained to chunk ${chunks.length}`);
+                    }
+                }, { once: true });
             } else {
-                // First audio, play immediately
                 newAudio.play();
                 console.log(`Started playing chunk ${chunks.length}`);
             }
-            
+
+            this.blobTail = newAudio;
             audio = newAudio;
         }
 
@@ -752,8 +831,8 @@ class TtsWebuiProvider {
 
     async previewTtsVoice(voiceId) {
         // A manual generation replaces whatever is currently queued
-        this.clearStreamingAudio();
-        this.audioElement.pause();
+        this.stopPlayback();
+        const { signal } = this.abortController;
         this.audioElement.currentTime = 0;
 
         const text = getPreviewString('en-US');
@@ -761,7 +840,7 @@ class TtsWebuiProvider {
 
         if (this.settings.streaming) {
             // Use shared streaming method
-            await this.processStreamingAudio(response);
+            await this.playInOrder(() => this.processStreamingAudio(response, signal), signal);
         } else {
             // For non-streaming, response is a fetch Response object
             if (!response.ok) {
